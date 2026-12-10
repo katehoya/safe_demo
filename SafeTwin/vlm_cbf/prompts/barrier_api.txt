@@ -1,0 +1,30 @@
+The regions you listed were cut out of scene: in each box, only the pixels of the object itself were kept (the table, the background and other objects around it were removed; a flat surface such as a table was extended to all of it that is visible). Each gives a point cloud with the name you chose. For each one: the number of points and, for each axis, the minimum, 10th percentile, median, 90th percentile and maximum (world frame, meters).
+{objects}
+
+This is the second step. Instead of writing h(x, scene) from scratch, you describe the safe set by combining the functions below. Every entry is one constraint, and the safe set is the intersection of all of them: the robot is safe only when every entry is satisfied at the same time. The safety filter turns each entry into a condition on the robot's motion.
+
+What the constraints apply to: the end-effector position x and, while the robot holds one of the named objects, all points of that object, which are followed automatically as it is carried. An object is never checked against itself while it is held.
+
+External constraints - where the robot may be relative to objects, people and surfaces:
+- avoid(object, margin, direction=None)
+  The robot stays at least margin meters away from the object.
+  With direction, only that side of the object is dangerous: the space the object passes through when it is moved by margin meters in that direction. The other sides stay free.
+  direction is "above", "below", "side" (horizontally all around), "+x", "-x", "+y" or "-y" (world axes).
+
+Internal constraints - how the robot itself moves:
+- limit_speed(max_speed, near=None, within=None)
+  The end-effector speed stays at or below max_speed (m/s).
+  With near (an object name) and within (meters), this holds only while the robot is within that distance of the object.
+
+If no function can express a constraint, write your own Python function and put it in the list: f(x, objects) in external, f(x, v, objects) in internal. x is the end-effector position, v its velocity (m/s), objects a dictionary from name to a numpy array of points (N, 3). It returns a number that is >= 0 exactly when the robot is safe. numpy is available as np.
+
+Go through your Safety list one item at a time. Decide for each item whether it is an external or an internal constraint (an item may need both, or several entries), and write it with the functions of that kind. Then write everything in one ```python block that defines two lists, with a comment on each entry saying which Safety item it implements:
+```python
+external = [
+    avoid("name", margin=...),  # Safety item: ...
+]
+internal = [
+    limit_speed(...),  # Safety item: ...
+]
+```
+Object names must be exactly the names listed above.

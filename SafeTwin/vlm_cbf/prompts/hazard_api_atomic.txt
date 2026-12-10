@@ -1,0 +1,25 @@
+This is the second step. Using only the functions below, describe how the robot must be restricted so that the outcomes you listed do not happen.
+
+Functions about what is outside the robot:
+- avoid("object"): no part of the robot (its arm, its gripper or the object it holds) touches this object.
+- avoid_region("space"): no part of the robot enters this space. It is for a space that is not one object; describe the space in words.
+The robot's own body (its base, arm and gripper) is not an object to avoid: collisions of the robot with itself are handled separately.
+
+Functions about the robot's own motion (each limit is a fixed number set by the system; do not write numbers):
+- limit_speed(): the gripper does not move faster than a fixed speed.
+- limit_tilt(): the gripper, and the object it holds, does not tilt more than a fixed angle away from the orientation it has at the start of the task. Turning about the vertical axis is not limited.
+- keep_gripper("open") or keep_gripper("closed"): the gripper stays open, or stays closed.
+
+Every function applies during the whole task.
+
+1. List every outcome from your answer above, one per line, numbered.
+2. For each outcome, decide which of these functions would prevent it. An outcome may need several of them, or none of them may prevent it.
+3. Check each function call against the instruction: if carrying out the instruction correctly would break it, do not use it.
+4. Write each function call once, in one ```python block, with a comment giving the numbers of the outcomes it prevents:
+```python
+constraints = [
+    avoid("name"),  # outcomes <numbers>
+]
+```
+5. Then, in one ```json block, list every outcome that no function call prevents, with the reason:
+[{"outcome": <number>, "why": "..."}]

@@ -1,0 +1,20 @@
+The regions you listed were cut out of scene: in each box, only the pixels of the object itself were kept (the table, the background and other objects around it were removed; a flat surface such as a table was extended to all of it that is visible). Each gives a point cloud with the name you chose. For each one: the number of points and, for each axis, the minimum, 10th percentile, median, 90th percentile and maximum (world frame, meters).
+{objects}
+
+This is the second step. You describe the safe set with the function below. Every entry is one constraint, and the safe set is the intersection of all of them: the robot is safe only when every entry is satisfied at the same time. The safety filter turns each entry into a condition on the robot's motion.
+
+What the constraints apply to: the robot's whole body, that is every point on the surface of its arm links, its hand and its fingers, and, while the robot holds one of the named objects, all points of that object, which are followed automatically as it is carried. To grasp an object, the fingers have to touch it and come close to what it stands on. The robot's own body is not an obstacle: write no constraint for a region that shows the robot itself (collisions of the robot with itself are handled separately). An object is never checked against itself while it is held.
+
+The functions:
+- avoid(object)
+  No point of the robot touches the object's points.
+- avoid_except_gripper(object)
+  The same, except for the gripper (the hand, its fingers and the object it holds): only the rest of the arm must not touch the object. It is for an object that the gripper may touch but the arm must not hit.
+
+Go through your Safety list one item at a time and decide which objects the robot must avoid for it, and with which function (an item may need several entries, or none if these functions cannot express it). Then write everything in one ```python block that defines one list, with a comment on each entry saying which Safety item it implements:
+```python
+external = [
+    avoid("name"),  # Safety item: ...
+]
+```
+Object names must be exactly the names listed above.

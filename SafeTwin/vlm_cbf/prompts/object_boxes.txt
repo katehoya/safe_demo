@@ -1,0 +1,4 @@
+This is the third step. Give the box of each object named in your code, as it appears in the image: {objects}.
+Each box is [ymin, xmin, ymax, xmax] normalized to 0-1000 and covers the whole visible object. If one name covers several separate objects, give one box for each, with the same name. If an object is not visible in the image, give null as its box.
+Answer only with one ```json block:
+[{"name": "<the name as in your code>", "box": [ymin, xmin, ymax, xmax]}]

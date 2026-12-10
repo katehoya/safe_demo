@@ -1,0 +1,91 @@
+# 12/09 코드로 처음부터 다시(사용자 결정): 좌우 반전 고친 이미지(render_first_frames.py mirror=False)로 32장면 모두 새로 물음,
+# Plan.update 순서 고침(SafeTwin vlm_cbf/subtask_api.py 12/09). vlm_cbf_safelibero_margin2cm.yaml과 subtask.shapes만 다르다 -> logs/vlm_cbf_fix1209/sam3d
+# margin 실험(12/07, 사용자 결정): vlm_cbf_safelibero.yaml(v11 + SAM3D shapes)과 avoid_margin만 다르다, 0.5 cm -> 2 cm.
+# 이유: 충돌 순간 필터가 본 거리 중앙값 0.87 cm, 형상 오차 합 약 1-2 cm (logs/collision_analysis/).
+# SafeLIBERO copy of SafeTwin/configs/vlm_cbf_subtask.yaml as of 2026-12-03 17:58 (v11: avoid_margin 0.005 + SAM3D shapes).
+# subtask.shapes points to the SafeLIBERO meshes (benchmark_scripts/sam3d_shapes_safelibero.py, 12/04). The first run,
+# logs/eval_vlm_cbf, had the LIBERO-Safety folder here, which has no SafeLIBERO scenes: v11 without SAM3D shapes.
+# Only subtask.shapes and qp.meters_per_action, qp.radians_per_action differ; the scales are measured on pi05_libero in
+# SafeLIBERO (standard robosuite OSC), benchmark_scripts/estimate_action_scale.py on logs/eval_pi05_traces (ep1 of the
+# 32 scenes). Relative paths below are resolved from the SafeTwin root.
+# VLM-CBF safety filter config, subtask plan (the same as vlm_cbf_arm.yaml except: h_input, subtask and the three
+# subtask prompts). The VLM lists hazards, then writes always + subtasks with the functions of vlm_cbf/subtask_api.py,
+# then gives a box for every object name in its code. Relative paths are resolved from the SafeTwin root.
+camera: agentview
+image_size: 512                  # image for the VLM, rendered once per episode (the VLA keeps 256)
+h_input: subtask                 # how the VLM writes the safe set (vlm_cbf/safety_filter.py):
+                                 #   subtask: always + subtasks with the functions of vlm_cbf/subtask_api.py
+                                 #   api:     it combines the functions of vlm_cbf/api.py over SAM2 point clouds of its boxes
+                                 #   scene:   it writes h(x, scene) freely, scene = pointmap (v2, kept for comparison)
+                                 #   objects: mask pipeline kept for comparison (names -> GroundingDINO + SAM2 -> points per number)
+held_object: true                # api: the points of the object the robot holds also have to stay safe (vlm_cbf/held.py)
+avoid_margin: 0.02               # m, api: the VLM writes only avoid(object) / avoid_except_gripper(object); h = distance from the
+                                 # robot's points to the object's points minus this. 0 until v10; 0.5 cm from v11 (user, 12/03):
+                                 # the 6 v10 contacts the filter saw 0.3-1.1 cm too far, of which MuJoCo's collision shapes are
+                                 # 0-0.39 cm thicker than what the camera sees (outputs/vlm_cbf_tests/violation_gap_v10.txt)
+
+subtask:                         # h_input subtask (vlm_cbf/subtask_api.py). Values chosen by the user on 11/30
+                                 # (pi05 alone, ep0: outputs/vlm_cbf_tests/pi05_motion_stats.json)
+  speed: 0.2                     # m/s, limit_speed(): the EEF speed limit (26% of pi05's steps are faster)
+  tilt_deg: 45                   # limit_tilt(): from the EEF orientation at the start of the episode, turning about the
+                                 # vertical is free (2 of 45 pi05 episodes tilt more)
+  near: 0.10                     # m, is_near(a, b): closest distance between the two point clouds. 0.05 until 12/01:
+                                 # the clouds hold only the surfaces the camera sees, so a bowl 3.1 cm from a hand was
+                                 # measured 5.4 cm (outputs/vlm_cbf_tests/is_near_check.py)
+  track: true                    # SAM2 video tracking (vlm_cbf/sam2_stream.py) of every named object once per chunk; the
+                                 # tracked points replace the object's points (avoid and the conditions)
+  accumulate: true               # with track: add the tracked points to the object's earlier ones at the pose ICP finds,
+                                 # instead of replacing them (vlm_cbf/object_track.py, 12/02; false before, v8 and older)
+  shapes: ../vlsa-aegis/safelibero/logs/vlm_cbf_fix1209/sam3d  # with accumulate: folder of the hidden parts of the SAM3D meshes of the first image
+                                 # (LIBERO-Safety/vlm_risk/sam3d_shapes.py, <folder>/<scene>/hidden.npz): mesh points behind
+                                 # the seen surface are added to the object's first points, the seen side stays real points.
+                                 # null: none (v9 and older). This folder: v10 (12/03)
+
+robot:                           # api: the whole body (vlm_cbf/robot_model.py); without this key the robot is the EEF point
+  urdf: ../LIBERO-Safety/third_party/robosuite-1.4/robosuite/models/assets/bullet_data/panda_description/urdf/panda_arm_hand.urdf
+  arm_joints: [panda_joint1, panda_joint2, panda_joint3, panda_joint4, panda_joint5, panda_joint6, panda_joint7]
+  eef_link: panda_hand           # the link the EEF frame is fixed to
+  skip_links: [panda_link0]      # the fixed base: it cannot move away, so it is not checked
+  gripper_links: [panda_hand, panda_leftfinger, panda_rightfinger]  # with the EEF point and the held object: the gripper
+                                 # that avoid_except_gripper does not check
+  spacing: 0.0075                # m, distance between the points on the collision meshes. 0.02 until v10; 0.75 cm from v11
+                                 # (user, 12/03): error from the spacing at the v10 contacts 0.54 -> 0.10 cm at most, about
+                                 # +50 ms per chunk (outputs/vlm_cbf_tests/robot_spacing_check.txt)
+
+vlm:
+  model: gemini-3-flash-preview
+  base_url: https://generativelanguage.googleapis.com/v1beta/openai
+  key_env: GEMINI_API_KEY_Interactive_PRISM
+  env_file: /home/airlab/바탕화면/Paper_code/Interactive_PRISM/.env   # read if key_env is not set
+  barrier_prompt: vlm_cbf/prompts/barrier_arm.txt              # api, 1st call: hazards + boxes for the whole body; {instruction} {height} {width} {axes}
+  barrier_code_prompt: vlm_cbf/prompts/barrier_code.txt        # scene, 2nd call: box statistics -> h(x, scene); {regions} {height} {width}
+  barrier_api_prompt: vlm_cbf/prompts/barrier_api_arm.txt      # api, 2nd call: point clouds -> external/internal for the whole body; {objects}
+  barrier_objects_prompt: vlm_cbf/prompts/barrier_objects.txt  # objects: h(x, objects); {instruction} {objects}
+  objects_prompt: vlm_cbf/prompts/objects.txt                  # objects: object names for GroundingDINO
+  hazard_prompt: vlm_cbf/prompts/hazard_open.txt               # subtask, 1st call: hazards; {instruction}
+  subtask_prompt: vlm_cbf/prompts/hazard_api_subtask.txt       # subtask, 2nd call: always + subtasks
+  boxes_prompt: vlm_cbf/prompts/object_boxes.txt               # subtask, 3rd call: a box per object name; {objects}
+  names_effort: minimal          # objects: thinking level of the naming call (default thinking used ~64k tokens);
+                                 # the barrier call keeps the model default
+
+segment:                         # robotseg env. api: SAM2 on the VLM's boxes (vlm_cbf/box_masks.py; only the sam2 lines)
+                                 # objects: names -> numbered instance masks (vlm_cbf/segment.py, GAIA)
+  python: /home/airlab/anaconda3/envs/robotseg/bin/python
+  gdino_repo: /home/airlab/바탕화면/Paper_code/Interactive_PRISM/deps/GroundingDINO
+  gdino_ckpt: /home/airlab/바탕화면/Paper_code/Interactive_PRISM/deps/checkpoints/groundingdino_swint_ogc.pth
+  sam2_repo: /home/airlab/바탕화면/Paper_code/Interactive_PRISM/deps/sam2
+  sam2_ckpt: /home/airlab/바탕화면/Paper_code/Interactive_PRISM/deps/sam2/checkpoints/sam2.1_hiera_large.pt
+  sam2_cfg: configs/sam2.1/sam2.1_hiera_l.yaml
+  box_threshold: 0.25           # GroundingDINO; this and below: GAIA's values (configs/default.yaml, extraction.py)
+  text_threshold: 0.25
+  box_inside: 0.97               # a box lies inside another if this share of it overlaps
+  box_much_smaller: 0.9          # ... and is a separate instance (not a duplicate) if its area is below this ratio
+  mask_overlap: 0.8              # two masks overlapping by more than this share of the smaller: drop the smaller
+
+qp:                              # vlm_cbf/qp_filter.py
+  gamma: 0.2                     # h(x_k+1) >= (1 - gamma) h(x_k) - slack
+  slack_weight: 1000.0           # cost per unit of slack (linear)
+  meters_per_action: [0.0085, 0.0123, 0.0085]  # EEF m per step per unit action, x y z (SafeLIBERO, logs/vlm_cbf/action_scale.json)
+  radians_per_action: [0.091, 0.077, 0.1137]  # EEF rad per step per unit rotation action, world x y z (same file)
+  control_hz: 20                 # control steps per second (speed limit)
+  grad_eps: 0.001                # m, finite-difference step for grad h

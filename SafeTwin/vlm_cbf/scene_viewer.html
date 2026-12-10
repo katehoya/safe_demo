@@ -1,0 +1,62 @@
+<!doctype html>
+<!-- Template for pointcloud.save_html, which fills in the points, their colors and the starting view. -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>scene point cloud</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #ffffff; }
+  #info { position: absolute; top: 8px; left: 8px; padding: 6px 10px; font: 13px sans-serif; background: rgba(255, 255, 255, 0.85); }
+</style>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+             "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="info">
+  __N__ points (scene.npz, world frame, m), colored by rgb.png<br>
+  left drag: rotate, wheel: zoom, right drag: pan<br>
+  axes at the image-center point: red x, green y, blue z (up), 0.2 m
+</div>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+THREE.ColorManagement.enabled = false;  // keep the image colors as they are
+const bytes = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const xyz = new Float32Array(bytes("__XYZ__").buffer);
+const rgb = bytes("__RGB__");
+const target = new THREE.Vector3(...__TARGET__);
+
+const geometry = new THREE.BufferGeometry();
+geometry.setAttribute("position", new THREE.BufferAttribute(xyz, 3));
+geometry.setAttribute("color", new THREE.BufferAttribute(rgb, 3, true));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xffffff);
+scene.add(new THREE.Points(geometry, new THREE.PointsMaterial({ size: 0.004, vertexColors: true })));
+const axes = new THREE.AxesHelper(0.2);
+axes.position.copy(target);
+scene.add(axes);
+
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.01, 100);
+camera.up.set(0, 0, 1);
+camera.position.set(...__EYE__);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.copy(target);
+controls.update();
+
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+</script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+Here are the 3D points (world frame, meters) of scene inside each box you listed: the number of points and, for each axis, the minimum, 10th percentile, median, 90th percentile and maximum. A box holds every pixel inside it, so it can also contain the table, the background or other things around what you meant.
+{regions}
+
+This is the second step. Write Python code in a ```python block that defines
+    def h(x, scene):
+x is the end-effector position, a numpy array of 3. Return a number or a list of numbers; each must be >= 0 exactly when the robot is safe. numpy is available as np. scene is the array described before. To take the points of a box [ymin, xmin, ymax, xmax] (0-1000), use rows from ymin * {height} / 1000 to ymax * {height} / 1000 and columns from xmin * {width} / 1000 to xmax * {width} / 1000.

@@ -1,0 +1,374 @@
+"""Plug-and-play safety filter for a VLA: the VLM defines h(x) once per episode, a CBF-QP filters every chunk.
+
+    filt = SafetyFilter(cfg)
+    filt.reset(rgb, pmap, instruction, out_dir)        # episode start, before the VLA moves
+    filt.load(folder)                                  # or: the h saved earlier in folder, without calling the VLM
+    filt.set_base(base)                                # with cfg robot: world pose of the URDF root, every episode
+    filt.observe(eef_pos, eef_rot, width, closing, joints)  # every control step (used only by api; joints only with cfg robot)
+    actions, info = filt.filter(actions, eef_pos, view)  # every chunk, before executing it (view: subtask only)
+
+With cfg robot (h_input api), the robot is its whole body: every chunk, the joints for the EEF poses the chunk would
+reach are solved by IK and the links' points are checked too (robot_model.py, api.py).
+
+rgb and pmap come from an environment adapter (e.g. vlm_cbf/libero_camera.py): the image the VLM sees and the world
+point of each of its pixels. Episode start (define_safe_set), saved in out_dir; cfg["h_input"] picks the path:
+
+api (default), two VLM calls in one conversation; the VLM combines given functions (api.py):
+    1. same call as scene (an answer_1.txt already in out_dir is reused instead)  -> prompt_1.txt, answer_1.txt, regions.json
+    2. robotseg env: SAM2 cuts the object out of each box (box_masks.py)           -> masks.npz
+    3. masks + pointmap -> one world point cloud per region name                   -> objects.npz
+    4. barrier_api prompt with the statistics of each point cloud: code defining external and internal constraints
+                                                                                   -> prompt_2.txt, answer_2.txt
+    While the robot carries a named object, held.py follows its points (cfg["held_object"]).
+scene (kept for comparison), two VLM calls; h(x, scene) with scene = pmap:  -> rgb.png, scene.npz, scene.html
+    1. barrier prompt + rgb (with the world axis directions read from pmap): expected motion,   -> prompt_1.txt,
+       hazards, and the image boxes whose 3D points the VLM needs                                  answer_1.txt, regions.json
+    2. barrier_code prompt with statistics of pmap inside each box: code defining h(x, scene)   -> prompt_2.txt, answer_2.txt
+    The VLM never gets pmap itself: only the axis sentence and the box statistics. h reads pmap when it runs.
+subtask, three VLM calls in one conversation, made before the evaluation by LIBERO-Safety/vlm_risk/ask_subtask.py
+(the evaluation loads them, no VLM call): hazards, then always + subtasks with the functions of subtask_api.py, then a
+box per object name of the code -> regions.json, masks.npz (box_masks.py), objects.npz (one point cloud per name).
+    Every chunk (cfg subtask.track): view = (rgb, pmap, robot pixels) of now; the SAM2 tracker (sam2_stream.py) finds
+    every named object again and its points (without the robot's pixels) replace the old ones, except for the held
+    object, which held.py moves with the gripper. With cfg subtask.accumulate the new points are instead added to the
+    object's earlier ones at the pose ICP finds (object_track.py), the held object's too. With cfg subtask.shapes
+    (and accumulate) an object also starts with the hidden part of its SAM3D mesh of the first image: the mesh points
+    behind the surface the camera saw (LIBERO-Safety/vlm_risk/sam3d_shapes.py, names of avoid, avoid_except_gripper,
+    is_grasped, is_released whose mesh fits the seen points), so its back is there before the camera ever sees it.
+    Then the plan picks the current subtask (on the chunk pi05 proposes), and its avoid, limit_speed and limit_tilt go
+    into the QP; keep_gripper overwrites the gripper actions.
+objects (mask pipeline, kept for comparison):
+    1. VLM, objects prompt: the object categories in the image         -> objects_answer.txt, names.json
+       (thinking level cfg["vlm"]["names_effort"]; they only tell GroundingDINO what to look for)
+    2. robotseg env: GroundingDINO + SAM2, one mask per instance,      -> masks.npz, marks.png
+       numbered "0", "1", ... (segment.py, GAIA's detection steps)
+    3. masks + pointmap -> one world point cloud per number             -> objects.npz
+    4. VLM, barrier_objects prompt + marks.png (numbered outlines):    -> barrier_prompt.txt, barrier_answer.txt
+       code defining h(x, objects). The VLM itself tells what each number is.
+"""
+import json
+import re
+import subprocess
+import traceback
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+from scipy import ndimage
+
+from vlm_cbf import api, barrier, gemini, held, object_track, pointcloud, qp_filter, robot_model, sam2_stream, subtask_api
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def ask_barrier(image, prompt, cfg, out_dir):
+    (out_dir / "barrier_prompt.txt").write_text(prompt)
+    answer, usage = gemini.ask(image, prompt, cfg)
+    (out_dir / "barrier_answer.txt").write_text(answer)
+    return answer, usage
+
+
+def read_regions(answer):
+    """The boxes the VLM listed: the last ```json block (or the last [...]) of its answer. [] if none can be read."""
+    blocks = re.findall(r"```json\s*(.*?)```", answer, re.S) or re.findall(r"(\[\s*\{.*\}\s*\])", answer, re.S)
+    try:
+        regions = json.loads(blocks[-1])
+        return [{"name": str(r["name"]), "box": [float(v) for v in r["box"]]} for r in regions]
+    except Exception:
+        return []
+
+
+def first_call(rgb, pmap, instruction, cfg, out_dir):
+    """1st VLM call, the same for scene and api; not made if out_dir already has its answer. Returns the conversation
+    so far, the answer, the regions, the prompt values and the usage."""
+    np.savez_compressed(out_dir / "scene.npz", scene=pmap.astype(np.float32))
+    height, width = pmap.shape[:2]
+    fill = {"{instruction}": instruction, "{height}": str(height), "{width}": str(width),
+            "{axes}": pointcloud.axes_text(pmap)}
+    if (out_dir / "answer_1.txt").exists():
+        prompt, answer, usage = (out_dir / "prompt_1.txt").read_text(), (out_dir / "answer_1.txt").read_text(), None
+    else:
+        prompt = fill_in((ROOT / cfg["vlm"]["barrier_prompt"]).read_text(), fill)
+        answer, usage = gemini.chat([gemini.user_message(prompt, rgb)], cfg["vlm"])
+    messages = [gemini.user_message(prompt, rgb), {"role": "assistant", "content": answer}]
+    regions = read_regions(answer)
+    for name, text in (("prompt_1.txt", prompt), ("answer_1.txt", answer), ("regions.json", json.dumps(regions, indent=1))):
+        (out_dir / name).write_text(text)
+    return messages, answer, regions, fill, usage
+
+
+def second_call(messages, prompt, cfg, out_dir):
+    answer, usage = gemini.chat(messages + [gemini.user_message(prompt)], cfg["vlm"])
+    (out_dir / "prompt_2.txt").write_text(prompt)
+    (out_dir / "answer_2.txt").write_text(answer)
+    return answer, usage
+
+
+def scene_safe_set(rgb, pmap, instruction, cfg, out_dir):
+    """h gets the whole pointmap; two VLM calls in one conversation. Returns (h input, both answers, usage)."""
+    pointcloud.save_html(pmap, rgb, out_dir / "scene.html")
+    messages, answer_1, regions, fill, usage_1 = first_call(rgb, pmap, instruction, cfg, out_dir)
+    fill["{regions}"] = pointcloud.region_stats(pmap, regions)
+    prompt_2 = fill_in((ROOT / cfg["vlm"]["barrier_code_prompt"]).read_text(), fill)
+    answer_2, usage_2 = second_call(messages, prompt_2, cfg, out_dir)
+    answer = f"[First answer]\n{answer_1}\n\n[Second answer]\n{answer_2}"
+    return pmap, answer, {"barrier_1": usage_1, "barrier_2": usage_2}
+
+
+def api_safe_set(rgb, pmap, instruction, cfg, config_path, out_dir):
+    """The VLM combines the functions of api.py over one point cloud per region. Same return as above."""
+    messages, answer_1, regions, _, usage_1 = first_call(rgb, pmap, instruction, cfg, out_dir)
+    subprocess.run([cfg["segment"]["python"], str(ROOT / "vlm_cbf" / "box_masks.py"), str(out_dir), "--config",
+                    str(config_path)], check=True)
+    masks = np.load(out_dir / "masks.npz")
+    objects = pointcloud.region_objects(pmap, regions, [masks[str(i)] for i in range(len(regions))])
+    np.savez_compressed(out_dir / "objects.npz", **objects)
+    prompt_2 = fill_in((ROOT / cfg["vlm"]["barrier_api_prompt"]).read_text(),
+                       {"{objects}": pointcloud.object_stats(objects)})
+    answer_2, usage_2 = second_call(messages, prompt_2, cfg, out_dir)
+    answer = f"[First answer]\n{answer_1}\n\n[Second answer]\n{answer_2}"
+    return objects, answer, {"barrier_1": usage_1, "barrier_2": usage_2}
+
+
+def fill_in(template, fill):
+    for key, value in fill.items():
+        template = template.replace(key, value)
+    return template
+
+
+def ask_object_names(rgb, cfg, out_dir):
+    answer, usage = gemini.ask(rgb, (ROOT / cfg["objects_prompt"]).read_text(), cfg, cfg.get("names_effort"))
+    (out_dir / "objects_answer.txt").write_text(answer)
+    names = list(dict.fromkeys(json.loads(re.search(r"\[.*\]", answer, re.S).group(0))))  # each category once
+    (out_dir / "names.json").write_text(json.dumps(names, indent=1))
+    return names, usage
+
+
+def segment(cfg, config_path, out_dir):
+    """Runs segment.py in the robotseg env on out_dir/rgb.png + names.json. Returns {"0": mask, "1": mask, ...}."""
+    subprocess.run([cfg["python"], str(ROOT / "vlm_cbf" / "segment.py"), str(out_dir), "--config", str(config_path)],
+                   check=True)
+    masks = np.load(out_dir / "masks.npz")
+    return {number: masks[number] for number in masks.files}
+
+
+def objects_safe_set(rgb, pmap, instruction, cfg, config_path, out_dir):
+    """Mask pipeline, kept for comparison: h gets one point cloud per numbered object. Same return as above."""
+    _, usage_names = ask_object_names(rgb, cfg["vlm"], out_dir)
+    objects = pointcloud.object_points(pmap, segment(cfg["segment"], config_path, out_dir))
+    np.savez_compressed(out_dir / "objects.npz", **objects)
+    prompt = (ROOT / cfg["vlm"]["barrier_objects_prompt"]).read_text().replace("{instruction}", instruction)
+    prompt = prompt.replace("{objects}", pointcloud.summary(objects))
+    marks = np.array(Image.open(out_dir / "marks.png").convert("RGB"))
+    answer, usage = ask_barrier(marks, prompt, cfg["vlm"], out_dir)
+    return objects, answer, {"objects": usage_names, "barrier": usage}
+
+
+def define_safe_set(rgb, pmap, instruction, cfg, config_path, out_dir):
+    """Returns {h_input, barrier_answer, usage}; the VLM's h is called as h(x, h_input).
+    barrier_answer holds all the VLM wrote (both answers in the scene path); h is its last python block."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(rgb).save(out_dir / "rgb.png")
+    if cfg["h_input"] == "api":
+        h_input, answer, usage = api_safe_set(rgb, pmap, instruction, cfg, config_path, out_dir)
+    elif cfg["h_input"] == "scene":
+        h_input, answer, usage = scene_safe_set(rgb, pmap, instruction, cfg, out_dir)
+    else:
+        h_input, answer, usage = objects_safe_set(rgb, pmap, instruction, cfg, config_path, out_dir)
+    return {"h_input": h_input, "barrier_answer": answer, "usage": usage}
+
+
+class SafetyFilter:
+    """An error in the VLM's h code never stops the episode: it is recorded in self.errors and the actions pass
+    through unfiltered (the whole episode if h cannot be built, otherwise only the chunk where it failed)."""
+
+    def __init__(self, cfg, config_path, log_dir=None):
+        """log_dir: where the SAM2 tracker (h_input subtask) writes its messages."""
+        self.cfg = cfg
+        self.config_path = config_path
+        self.h = self.safe_set = self.held = self.plan = None
+        self.rot = np.eye(3)
+        self.errors = []
+        self.body = robot_model.RobotModel(cfg["robot"], ROOT / cfg["robot"]["urdf"]) if cfg.get("robot") else None
+        self.joints = None
+        self.tracks = cfg["h_input"] == "subtask" and cfg["subtask"]["track"]  # the caller passes a view every chunk
+        self.tracker, self.track_names, self.log_dir = None, [], Path(log_dir or ".")
+
+    def set_base(self, base):
+        """With cfg robot: world pose (4, 4) of the URDF root link, at the start of every episode."""
+        if self.body is not None:
+            self.body.start_episode(base)
+
+    def reset(self, rgb, pmap, instruction, out_dir):
+        if self.cfg["h_input"] == "subtask":
+            raise NotImplementedError("h_input subtask: ask first (LIBERO-Safety/vlm_risk/ask_subtask.py), then load()")
+        safe_set = define_safe_set(rgb, pmap, instruction, self.cfg, self.config_path, out_dir)
+        self.set_h(safe_set["barrier_answer"], safe_set["h_input"])
+        return safe_set
+
+    def load(self, folder):
+        """Instead of reset: the h saved in folder by an earlier run with the same h_input. No VLM call."""
+        folder = Path(folder)
+        if self.cfg["h_input"] in ("api", "subtask"):
+            h_input = dict(np.load(folder / "objects.npz"))
+        else:
+            h_input = np.load(folder / "scene.npz")["scene"].astype(float)
+        self.set_h((folder / "answer_2.txt").read_text(), h_input)
+        self.shapes = self.load_shapes(folder.name)
+        if self.tracks and self.plan is not None:
+            try:
+                self.start_tracker(folder)
+            except Exception:
+                self.errors.append({"where": "tracker", "error": traceback.format_exc()})
+                self.track_names = []  # no tracking in this episode: the first image's points stay
+
+    def load_shapes(self, scene):
+        """With cfg subtask.shapes: the hidden parts of this scene's SAM3D meshes are added to the objects' first-image
+        points. Returns their names (none without the option or the file)."""
+        folder = self.cfg["subtask"].get("shapes") if self.cfg["h_input"] == "subtask" else None
+        path = ROOT / folder / scene / "hidden.npz" if folder else None
+        if self.safe_set is None or path is None or not path.exists():
+            return set()
+        hidden = {name: points for name, points in np.load(path).items() if len(points)}
+        for name, points in hidden.items():
+            seen = self.safe_set.objects.get(name, np.empty((0, 3)))
+            self.safe_set.move(name, np.vstack([seen, points]))
+        return set(hidden)
+
+    def start_tracker(self, folder):
+        """Gives the SAM2 tracker the first image and the mask of every box (regions.json, masks.npz)."""
+        regions = json.loads((folder / "regions.json").read_text())
+        self.track_names = [r["name"] for r in regions]
+        if self.cfg["subtask"].get("accumulate"):
+            self.object_tracks = {name: object_track.TrackedObject(self.safe_set.objects.get(name, np.empty((0, 3))))
+                                  for name in dict.fromkeys(self.track_names)}
+        if not regions:
+            return
+        masks = np.load(folder / "masks.npz")
+        if self.tracker is None:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            self.tracker = sam2_stream.Tracker(self.config_path, self.cfg["segment"]["python"], self.log_dir / "tracker.log")
+        rgb = np.array(Image.open(folder / "rgb.png").convert("RGB"))
+        self.tracker.start(rgb, [masks[str(i)] for i in range(len(regions))])
+
+    def set_h(self, answer, h_input):
+        self.h, self.safe_set, self.held, self.plan, self.errors = None, None, None, None, []
+        self.ref_rot, self.was_held, self.track_names, self.object_tracks, self.shapes = None, set(), [], {}, set()
+        try:
+            code = barrier.extract_code(answer)
+            if self.cfg["h_input"] == "subtask":
+                self.plan = subtask_api.Plan(code, self.cfg)
+                self.safe_set = api.SafeSet(None, h_input, self.cfg.get("avoid_margin"))
+                self.held = held.HeldObject(self.safe_set)
+                self.h = self.safe_set.h
+            elif self.cfg["h_input"] == "api":
+                self.safe_set = api.SafeSet(code, h_input, self.cfg.get("avoid_margin"))
+                self.held = held.HeldObject(self.safe_set) if self.cfg["held_object"] else None
+                self.h = self.safe_set.h
+            else:
+                h = barrier.make_barrier(code, h_input)
+                self.h = lambda x, k=0: h(x)
+        except Exception:
+            self.errors.append({"where": "reset", "error": traceback.format_exc()})
+
+    def observe(self, eef_pos, eef_rot, width, closing, joints=None):
+        """Robot state of this control step: EEF pose (3,), (3, 3), finger width (m), whether the last gripper
+        action closes the gripper, and (cfg robot) the URDF joint values {name: value}."""
+        self.rot = np.asarray(eef_rot, dtype=float)
+        self.joints = joints
+        if getattr(self, "ref_rot", None) is None:
+            self.ref_rot = self.rot.copy()  # the orientation at the start of the episode (limit_tilt)
+        if self.body is not None and self.body.eef is None:
+            self.body.set_eef(joints, np.asarray(eef_pos, dtype=float), self.rot)
+        if self.held is not None:
+            self.held.update(np.asarray(eef_pos, dtype=float), self.rot, width, closing)
+            if self.safe_set.held is not None:
+                self.was_held.add(self.safe_set.held)
+
+    def filter(self, actions, eef_pos, view=None):
+        """view (h_input subtask): (rgb, pmap, robot pixels) of now, rendered as at the episode start."""
+        if self.h is None:
+            return actions, {"status": "no_h"}
+        s, eef_pos, internal = self.safe_set, np.asarray(eef_pos, dtype=float), {}
+        try:
+            if self.plan is not None:
+                return self.filter_subtask(np.asarray(actions, dtype=float), eef_pos, view)
+            if s is not None and self.body is not None:
+                xbar, rbar = qp_filter.nominal(actions, eef_pos, self.rot, self.cfg["qp"])
+                points, moves = self.body.predict(self.joints, xbar, rbar)
+                s.start(eef_pos, self.rot, xbar, rbar, {"points": points, "moves": moves, "parts": self.body.parts,
+                                                        "links": self.body.links, "gripper": self.body.gripper})
+            elif s is not None:
+                s.start(eef_pos, self.rot)
+            if s is not None:
+                internal = {"speed_cap": s.speed_cap, "own_internal": s.own_internal}
+            out, info = qp_filter.filter_chunk(actions, eef_pos, self.h, self.cfg["qp"], **internal)
+            return out, {**info, "held": s.held if s else None}
+        except Exception:
+            self.errors.append({"where": "filter", "error": traceback.format_exc()})
+            return actions, {"status": "error"}
+
+    def filter_subtask(self, actions, eef_pos, view):
+        s, info = self.safe_set, {}
+        if view is not None and self.tracker is not None and self.track_names:
+            info["tracked_pixels"] = self.update_points(*view, eef_pos)
+            if self.object_tracks:
+                info["object_tracks"] = {name: t.note for name, t in self.object_tracks.items()}
+        xbar, rbar = qp_filter.nominal(actions, eef_pos, self.rot, self.cfg["qp"])
+        world = subtask_api.World(s, self.was_held, xbar, rbar, bool((actions[:, 6] > 0).any()))
+        active = self.plan.update(world)
+        avoids = [c for c in active if isinstance(c, api.Avoid)]
+        s.external = [c for c in avoids if c.object in s.objects]
+        s.internal = [c for c in active if isinstance(c, api.LimitSpeed)]
+        tilt = next((c for c in active if isinstance(c, subtask_api.LimitTilt)), None)
+        body = None
+        if self.body is not None:
+            points, moves = self.body.predict(self.joints, xbar, rbar)
+            body = {"points": points, "moves": moves, "parts": self.body.parts, "links": self.body.links,
+                    "gripper": self.body.gripper}
+        s.start(eef_pos, self.rot, xbar, rbar, body)
+        out, qp_info = qp_filter.filter_chunk(actions, eef_pos, s.h, self.cfg["qp"], speed_cap=s.speed_cap,
+                                              own_internal=s.own_internal)
+        if tilt is not None:
+            out[:, 3:6], tilt_info = qp_filter.limit_tilt(actions[:, 3:6], self.rot, self.ref_rot, tilt.max_deg, self.cfg["qp"])
+            qp_info.update(tilt_info)
+        for c in active:
+            if isinstance(c, subtask_api.KeepGripper):
+                out[:, 6] = 1.0 if c.state == "closed" else -1.0
+        return out, {**qp_info, **info, "held": s.held, "subtask": self.plan.index,
+                     "active": [subtask_api.text(c) for c in active], "columns": s.columns(),
+                     "missing": sorted({c.object for c in avoids} - set(s.objects))}
+
+    def update_points(self, rgb, pmap, robot, eef_pos):
+        """Tracks every box on this frame. Each named object (the union of its boxes, without the robot's pixels,
+        eroded by 2 pixels as in box_masks.py) gets its new points, unless it is held or its mask is empty.
+        With cfg subtask.accumulate: its accumulated points instead (object_track.py), the held object's too.
+        eef_pos: EEF position now (the orientation is the last observe's). Returns the number of pixels per name."""
+        masks, s, pixels, moved = self.tracker.track(rgb), self.safe_set, {}, []
+        for name in dict.fromkeys(self.track_names):
+            mask = np.any([m for m, n in zip(masks, self.track_names) if n == name], axis=0) & ~robot
+            mask = ndimage.binary_erosion(mask, np.ones((3, 3), bool), iterations=2)
+            pixels[name] = int(mask.sum())
+            points = pointcloud.mask_points(pmap, mask) if mask.any() else np.empty((0, 3))
+            if name in self.object_tracks:
+                points = self.object_tracks[name].update(points, (eef_pos, self.rot), name == s.held)
+                if name == s.held:
+                    s.held_points = (points - eef_pos) @ self.rot  # in the EEF frame
+                    continue
+            if name != s.held and len(points):
+                s.move(name, points)
+                moved.append(name)
+        if self.held is not None:
+            self.held.saw(moved)  # the EEF pose these points were seen from (held.py)
+        return pixels
+
+    def close(self):
+        if self.tracker is not None:
+            self.tracker.close()
+
+    def columns(self):
+        """A name for each value of h (api), the names of all the plan's calls (subtask), else None."""
+        if self.plan is not None:
+            return [subtask_api.text(c) for c in self.plan.always + [c for t in self.plan.subtasks for c in t.constraints]]
+        return self.safe_set.columns() if self.safe_set is not None else None

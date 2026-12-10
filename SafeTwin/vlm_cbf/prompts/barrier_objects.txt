@@ -1,0 +1,10 @@
+TODO: the pipeline prompt (chain of thought) is not written yet. This placeholder only fixes the interface.
+
+Instruction the robot will carry out: "{instruction}"
+
+Objects in the scene, by the number marked on them in the image (world frame, meters):
+{objects}
+
+At the end, write Python code in a ```python block that defines
+    def h(x, objects):
+x is the end-effector position (numpy array of 3, world frame, meters). objects maps each object number above (a string, e.g. "3") to its (N, 3) numpy array of world points. Return a number or a list of numbers; each must be >= 0 exactly when the robot is safe. numpy is available as np.
