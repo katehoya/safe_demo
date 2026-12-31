@@ -40,6 +40,7 @@ SCENES = ROOT / "logs/vlm_risk/v2/scenes.jsonl"
 CAMERA, SIZE = "agentview", 512
 REFINE = {"n_starts": 0, "iters": 20, "trim": 0.2, "max_points": 4000, "model_points": 20000}  # SafeTwin configs/real2twin.yaml
 FIRST = ["obstacle_avoidance_L0_2", "obstacle_avoidance_human_L0_2", "obstacle_avoidance_human_L2_2"]  # v9 실패 3장면 먼저
+ONLY = os.environ.get("SAM3D_ONLY", "")  # reconstruct, hidden: 이 정규식에 맞는 장면만 (12/11 SafeLIBERO ep1-9, ep0은 그대로)
 CALLS = r'(?:avoid|avoid_except_gripper|is_grasped|is_released)\("([^"]+)"'
 MARGIN = 0.01  # m: a mesh point is hidden only if it lies this far behind the surface the camera saw at its pixel
 FIT_MAX = 3.0  # mm: a mesh whose ICP fit to the seen points is worse is not used (12/03, chosen with the true surfaces:
@@ -96,19 +97,65 @@ def view():
         print(f"{sid}: VLM 이미지와 평균 차이 {same:.2f}, {names}", flush=True)
 
 
-def reconstruct():
+def load_model():
+    """SAM 3D (trellis env; about 3 minutes)."""
     import torch
-    import trimesh
     import yaml
     sys.path.insert(0, str(SAFETWIN))
-    from safetwin.real2twin import geometry, pose_refine
     from safetwin.real2twin.reconstruction import Sam3DReconstructor
-    from vlm_cbf import pointcloud
 
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "2")))
     sc = yaml.safe_load((SAFETWIN / "configs/real2twin.yaml").read_text())["sam3d"]
+    return Sam3DReconstructor(sc["repo"], sc["config"], sc["seed"])
+
+
+def place(mesh, v, mask, pointmap, obj, record, max_fit=np.inf):
+    """mesh (trimesh, camera frame of view v) -> ICP to the object's observed points -> if the fit is at most max_fit (mm):
+    obj/mesh_world.glb, points_world.npy (surface points) and pose.json ({**record, "icp_refine": report}).
+    Returns the report and the number of surface points (0 if not saved)."""
+    import trimesh
+    sys.path.insert(0, str(SAFETWIN))
+    from safetwin.real2twin import pose_refine
+    from vlm_cbf import pointcloud
+
+    dT, report = pose_refine.refine_pose(mesh, mask, pointmap, v["depth"], v["K"], REFINE)
+    if report["fit_mm_after"] > max_fit:
+        return report, 0
+    mesh.apply_transform(v["T_world_cam"] @ dT)  # refined, world
+    obj.mkdir(exist_ok=True)
+    mesh.export(obj / "mesh_world.glb")
+    points, _ = trimesh.sample.sample_surface_even(mesh, int(mesh.area / pointcloud.VOXEL ** 2) + 1, seed=0)
+    np.save(obj / "points_world.npy", pointcloud.thin(np.asarray(points)))
+    (obj / "pose.json").write_text(json.dumps({**record, "icp_refine": report}, indent=1))
+    return report, len(points)
+
+
+def make_mesh(model, v, mask, pointmap, obj):
+    """SAM 3D for one object of view v, then place(). None if the GPU ran out of memory (the object keeps its points)."""
+    import torch
+    import trimesh
+    from safetwin.real2twin import geometry
+
+    try:
+        res = model(v["rgb"], mask, pointmap)
+    except torch.OutOfMemoryError:  # one object must not stop the rest: it keeps its first-image points
+        torch.cuda.empty_cache()
+        return None
+    obj.mkdir(exist_ok=True)
+    res["mesh"].export(obj / "mesh_obj.glb")  # as run_real2twin.py: SAM 3D's GLB, read back as one mesh
+    mesh = trimesh.load(obj / "mesh_obj.glb", force="mesh", process=False)
+    R, t, s = geometry.sam3d_pose_to_cam(*(res[k] for k in ("rotation", "translation", "scale")))
+    mesh.vertices = mesh.vertices * s
+    mesh.apply_transform(geometry.pose_matrix(R, t))  # SAM 3D's own pose, camera frame
+    return place(mesh, v, mask, pointmap, obj, {"sam3d": {k: res[k].tolist() for k in ("rotation", "translation", "scale")}})
+
+
+def reconstruct():
+    sys.path.insert(0, str(SAFETWIN))
+    from safetwin.real2twin import geometry
+
     model = None
-    scenes = sorted((p.parent.name for p in OUT.glob("*/view.npz")), key=lambda s: (s not in FIRST, s))
+    scenes = sorted((p.parent.name for p in OUT.glob("*/view.npz") if re.search(ONLY, p.parent.name)), key=lambda s: (s not in FIRST, s))
     part, parts = (int(a) for a in sys.argv[2:4]) if len(sys.argv) > 3 else (0, 1)
     scenes = scenes[part::parts]  # reconstruct i n: the i-th of n processes (GPU shared; each loads its own model)
     for sid in scenes:
@@ -120,33 +167,15 @@ def reconstruct():
             if (obj / "pose.json").exists():
                 continue
             if model is None:
-                model = Sam3DReconstructor(sc["repo"], sc["config"], sc["seed"])
-            try:
-                res = model(v["rgb"], mask, pointmap)
-            except torch.OutOfMemoryError:  # one object must not stop the rest: it keeps its first-image points
-                torch.cuda.empty_cache()
-                print(f"{sid} {name}: GPU 메모리 부족, 메쉬 없음", flush=True)
-                continue
-            obj.mkdir(exist_ok=True)
-            res["mesh"].export(obj / "mesh_obj.glb")  # as run_real2twin.py: SAM 3D's GLB, read back as one mesh
-            mesh = trimesh.load(obj / "mesh_obj.glb", force="mesh", process=False)
-            R, t, s = geometry.sam3d_pose_to_cam(*(res[k] for k in ("rotation", "translation", "scale")))
-            mesh.vertices = mesh.vertices * s
-            mesh.apply_transform(geometry.pose_matrix(R, t))  # SAM 3D's own pose, camera frame
-            dT, report = pose_refine.refine_pose(mesh, mask, pointmap, v["depth"], v["K"], REFINE)
-            mesh.apply_transform(v["T_world_cam"] @ dT)  # refined, world
-            mesh.export(obj / "mesh_world.glb")
-            points, _ = trimesh.sample.sample_surface_even(mesh, int(mesh.area / pointcloud.VOXEL ** 2) + 1, seed=0)
-            np.save(obj / "points_world.npy", pointcloud.thin(np.asarray(points)))
-            (obj / "pose.json").write_text(json.dumps({"sam3d": {k: res[k].tolist() for k in ("rotation", "translation", "scale")},
-                                                       "icp_refine": report}, indent=1))
-            print(f"{sid} {name}: 점 {len(points)}, ICP {report}", flush=True)
+                model = load_model()
+            made = make_mesh(model, v, mask, pointmap, obj)
+            print(f"{sid} {name}: " + ("GPU 메모리 부족, 메쉬 없음" if made is None else f"점 {made[1]}, ICP {made[0]}"), flush=True)
 
 
 def hidden_parts():
     """Per scene: hidden.npz, name -> the hidden part of its mesh (empty if the mesh fits worse than FIT_MAX or failed),
     the file the filter reads (cfg subtask.shapes), and hidden.json (fit and point counts)."""
-    for view_path in sorted(OUT.glob("*/view.npz")):
+    for view_path in sorted(p for p in OUT.glob("*/view.npz") if re.search(ONLY, p.parent.name)):
         v, parts, report = np.load(view_path), {}, {}
         for name in map(str, v["names"]):
             obj = view_path.parent / name.replace(" ", "_")

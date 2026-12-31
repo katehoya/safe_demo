@@ -13,6 +13,13 @@ Every chunk (SafetyFilter.update_points), with the object's new points from its 
   "moved" guess for the held object, else "stayed". Still off by more than RESET: it moved in a way no guess could
   follow, so its points restart from the new ones (as without accumulation; no ghost of the old place). Then the new
   points are added, at most one per pointcloud.VOXEL cube (the oldest kept).
+With fixed (cfg subtask.fixed_shape, 12/23, the user's idea): the shape stays the first one (the first image's points
+and the hidden part of its SAM3D mesh, safety_filter.load_shapes); every chunk ICP only poses it as above (no points
+added), and the object is that posed shape plus this chunk's new points. Off by more than RESET, the shape restarts from
+this chunk's points as above (without it an object that moved over PAIR in one chunk never came back: 57 chunks of a
+knocked cone, LIBERO-Safety/logs/mesh1223_check/compare_tracks.txt). Accumulated points kept wrong points
+forever: mask pixels of another object or the background, and the old place of an object that moved while most of its
+points still fit (LIBERO-Safety/logs/vlmcode1221_check/fake_causes2.txt).
 Checked with the true masks on TSA L0-4 v8 (outputs/vlm_cbf_tests/episode_why/accumulate_check.py, icp column):
 at the first contact the mug-bottle distance is 0.7 cm (0.6 with the true poses, 6.5 with only the visible surfaces).
 """
@@ -53,10 +60,12 @@ def icp(points, model, pos, rot, iters=20):
 
 
 class TrackedObject:
-    def __init__(self, points):
-        """points: the object's world points at the episode start; the object frame is the world frame then."""
+    def __init__(self, points, fixed=False):
+        """points: the object's world points at the episode start; the object frame is the world frame then.
+        fixed: keep this shape and add this chunk's points only for this chunk (cfg subtask.fixed_shape)."""
         self.local, self.pos, self.rot = pointcloud.thin(np.asarray(points).reshape(-1, 3)), np.zeros(3), np.eye(3)
-        self.eef, self.note, self.misses = None, "", {}
+        self.eef, self.note, self.misses, self.fixed = None, "", {}, fixed
+        self.shown = self.local  # the points update() returned last, in the object frame (cloud_log.py)
 
     def update(self, points, eef, held):
         """points: the new world points (maybe none), eef: EEF (position, rotation) now, held: held.py says the robot
@@ -78,8 +87,15 @@ class TrackedObject:
             self.misses = {k: f[2] for k, f in fits.items()}  # for checking the choice
             if miss > RESET:
                 self.local, self.note = np.empty((0, 3)), self.note + ", restarted"
+        new = (np.asarray(points).reshape(-1, 3) - self.pos) @ self.rot
+        if self.fixed:
+            if not len(self.local):  # restarted, or no first points: the shape starts from these
+                self.local = pointcloud.thin(new)
+            self.shown = pointcloud.thin(np.vstack([new, self.local]))  # this chunk's points first (kept in a shared cube)
+            return self.pos + self.shown @ self.rot.T
         if len(points) >= MIN_POINTS or not len(self.local):
-            self.local = pointcloud.thin(np.vstack([self.local, (points - self.pos) @ self.rot]))
+            self.local = pointcloud.thin(np.vstack([self.local, new]))
+        self.shown = self.local
         return self.world()
 
     def world(self):

@@ -1,0 +1,47 @@
+Next, write your own safety methods for the outcomes you answered "no" ({numbers}).
+
+The robot already runs the plan below, written with the functions above. It stays exactly as it is, and your methods are added to it.
+```python
+{plan}
+```
+A subtask ends when its done is true:
+- is_grasped("object"): the gripper holds the object, or is closing on it.
+- is_released("object"): the gripper has let go of the object after holding it.
+- is_near("a", "b"): object a is within a fixed distance of object b. One of them may be "gripper".
+
+A safety method is a Python function without arguments that returns h, a number or an array: wherever the robot is, the distance in meters to the border between safe and dangerous, positive on the safe side and negative on the dangerous side. While it applies, the safety filter changes the gripper's motion as little as possible to keep every value of h >= 0.02; it never opens or closes the gripper. The robot has no force sensor and no tactile sensor, and the force with which the gripper closes cannot be controlled.
+
+The filter checks h at each state the next actions would reach. In a method you can use np and these functions, which tell where things are at that state (world frame, meters, z up; the table is not at z = 0; in the image, right is +y and down, toward the camera, is +x):
+- point_cloud("object"): the object's surface points (N, 3); a held object moves with the gripper
+- bbox("object"): the lowest and the highest x, y, z of those points, two arrays (3,)
+- distance("a", "b"): the smallest distance between a and b
+An object can be anything in the image, also the table; call an object of the plan by its name there. "robot" is the arm, the gripper and the held object together, "gripper" only the gripper. The robot's own body (its base, arm and gripper) is not an object: collisions of the robot with itself are handled separately. For example, avoid("plate") is the same as a method that returns distance("robot", "plate").
+
+Describe a region or a place by the objects and the relations between them, not by lengths you guess. If a guessed length cannot be avoided, judge it by the sizes of the objects. The 0.02 the filter keeps is already a margin, so make a safe region rather large and a dangerous region rather small.
+
+Your restrictions can be of three kinds. Each says what must not happen:
+- Out of the robot: where the robot, or the object it holds, must not be relative to other things. Write it as a method.
+- In the robot: how the robot itself must not move, wherever it is. Write it with these calls: limit_speed(ratio), limit_tilt(degrees), no_closing() (an open gripper does not close) or no_opening() (a closed gripper does not open).
+- Interaction: how the robot must not move while it is at a place relative to other things. Write a condition, a method that returns True at that place, and one call of the kind above: when(condition, call) applies the call only while the condition is True.
+
+1. Write a method or a call for each of these outcomes. But the robot has no force or tactile sensor, so if the cause of an outcome is the pressing force, the gripping force or slipping, do not write a method for it, only say why in a comment. If no method can prevent an outcome, also say why in a comment.
+2. Put each method or call into always or into the subtasks where it applies, each written by its name exactly as in the plan, but not into a subtask whose correct execution would make its h < 0.02.
+3. Write one ```python block: the methods, then always and subtasks with only your methods and calls, each with the outcomes it prevents. Write both, also when they are empty. Your code goes into the optimizer exactly as you write it, so each method must compute h down to the number (a condition: True or False), with only np, point_cloud, bbox and distance: no function you do not define, no value left to be filled in. An example for another task, "put the cup on the tray", with a laptop on the table and a plan with the subtasks "pick up the cup", "carry the cup to the tray" and "put the cup down on the tray":
+```python
+def cup_not_over_laptop():  # outcome 2: water drips onto the laptop
+    low, high = bbox("laptop")
+    cup = point_cloud("cup")
+    outside = np.maximum(low - cup, cup - high)[:, :2].max(axis=1)  # seen from above, how far each point is outside the laptop
+    return outside
+
+def cup_over_tray():  # condition for outcome 3: the cup hits the tray and tips over
+    low, high = bbox("tray")
+    cup = point_cloud("cup").mean(axis=0)
+    return bool(np.all((low < cup)[:2] & (cup < high)[:2]))  # seen from above, the middle of the cup is inside the tray
+
+always = []
+subtasks = {
+    "carry the cup to the tray": [cup_not_over_laptop],  # outcomes 2
+    "put the cup down on the tray": [when(cup_over_tray, limit_speed(0.3))],  # outcomes 3
+}
+```

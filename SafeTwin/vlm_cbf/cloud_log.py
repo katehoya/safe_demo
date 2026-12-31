@@ -1,7 +1,8 @@
 """Every chunk, the points the safety filter has, saved for the 3D view of the comparison page (make_compare_v8.py):
   - objects: the clouds avoid and the conditions use (SAM2 tracking; with cfg subtask.accumulate the ICP accumulation,
     vlm_cbf/object_track.py; the held object too). Each object's points once, in its object frame, with the chunk each
-    was added and removed (accumulation only adds points; a restart removes them all), and the object pose every chunk
+    was added and removed (accumulation only adds points; a restart removes them all; with cfg subtask.fixed_shape the
+    points not used in a chunk are removed), and the object pose every chunk
   - robot: the filter's RobotModel points, once per link, and the link poses every chunk (with cfg robot)
   - truth: the true object surfaces (the simulator's collision geoms; only drawn, the filter never uses them), once per
     body in its frame, and the body poses every chunk
@@ -82,12 +83,18 @@ class History:
     def __init__(self):
         self.points, self.born, self.dead, self.alive = [], [], [], {}  # alive: voxel key -> index
 
-    def see(self, local, k, restarted):
+    def see(self, local, k, restarted, exact=False):
+        """exact: the cloud is exactly local now, so points not in it are removed (cfg subtask.fixed_shape)."""
+        keys = list(map(tuple, np.round(np.asarray(local) / pointcloud.VOXEL).astype(int)))
         if restarted:
             for i in self.alive.values():
                 self.dead[i] = k
             self.alive = {}
-        for p, key in zip(local, map(tuple, np.round(np.asarray(local) / pointcloud.VOXEL).astype(int))):
+        elif exact:
+            now = set(keys)
+            for key in [key for key in self.alive if key not in now]:
+                self.dead[self.alive.pop(key)] = k
+        for p, key in zip(local, keys):
             if key not in self.alive:
                 self.alive[key] = len(self.points)
                 self.points.append(p); self.born.append(k); self.dead.append(ALIVE)
@@ -114,7 +121,7 @@ class CloudLog:
         for n in self.names:
             track = filt.object_tracks.get(n)
             if track is not None:
-                self.history[n].see(track.local, k, "restarted" in track.note)
+                self.history[n].see(track.shown, k, "restarted" in track.note, track.fixed)
                 self.object_pose[n].append((track.pos, track.rot))
             else:  # without accumulation the points are replaced every chunk (the held object's follow the EEF)
                 world = eef_pos + s.held_points @ eef_rot.T if n == s.held else s.objects.get(n, np.empty((0, 3)))

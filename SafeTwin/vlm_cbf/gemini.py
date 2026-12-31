@@ -8,10 +8,14 @@ cfg["temperature"]: default 0; null sends none (models such as gpt-5.5 accept on
 import base64
 import io
 import os
+import time
 from pathlib import Path
 
 import requests
 from PIL import Image
+
+BUSY = (429, 500, 502, 503, 504)  # answers after which the same request is sent again (12/18: one 503 stopped a 600-scene run)
+TRIES = 6                          # at most 5 more tries, waiting 30, 60, ..., 150 s
 
 
 def api_key(cfg):
@@ -46,8 +50,16 @@ def chat(messages, cfg, effort=None):
         body["temperature"] = cfg.get("temperature", 0)
     if effort:
         body["reasoning_effort"] = effort
-    r = requests.post(f"{cfg['base_url']}/chat/completions", json=body, timeout=cfg.get("timeout", 300),
-                      headers={"Authorization": f"Bearer {api_key(cfg)}"})
+    for attempt in range(TRIES):
+        try:
+            r = requests.post(f"{cfg['base_url']}/chat/completions", json=body, timeout=cfg.get("timeout", 300),
+                              headers={"Authorization": f"Bearer {api_key(cfg)}"})
+            if r.status_code not in BUSY or attempt == TRIES - 1:
+                break
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt == TRIES - 1:
+                raise
+        time.sleep(30 * (attempt + 1))  # the server is busy: ask again later
     r.raise_for_status()
     data = r.json()
     return data["choices"][0]["message"]["content"], data.get("usage", {})

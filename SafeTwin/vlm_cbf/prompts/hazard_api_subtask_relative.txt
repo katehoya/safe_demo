@@ -1,0 +1,49 @@
+This is the second step. Using only the functions below, describe how the robot must be restricted so that the outcomes you listed do not happen.
+
+Functions about what is outside the robot:
+- avoid("object"): no part of the robot (its arm, its gripper or the object it holds) touches this object. Do not use it in a subtask where the robot has to touch the object to do its work: the object it grasps, the place it puts an object on or in, or the thing it pushes or closes.
+- avoid_except_gripper("object"): the same as avoid, but the gripper and the object it holds may touch this object; the arm may not. Do not use it in a subtask where the robot pushes or closes this object.
+The robot's own body (its base, arm and gripper) is not an object to avoid: collisions of the robot with itself are handled separately.
+
+Functions about the robot's own motion (you choose the numbers):
+- limit_speed(ratio): the gripper moves at most at this ratio of its normal speed, the speed it would have without this limit. The ratio is from 0 (it does not move) to 1 (its normal speed).
+- limit_tilt(degrees): the gripper, and the object it holds, does not tilt more than this angle away from the orientation it has when this limit begins to apply. If the subtasks right after it have limit_tilt too, the angle is still measured from that first orientation. Turning about the vertical axis is not limited.
+- keep_gripper("open") or keep_gripper("closed"): the gripper stays open, or stays closed.
+
+Functions that tell when a subtask is done (the system checks them while the robot moves; the distance is a fixed number set by the system):
+- is_grasped("object"): the gripper holds this object, or is closing on it.
+- is_released("object"): the gripper has let go of this object after holding it.
+- is_near("object a", "object b"): object a is within a fixed distance of object b. One of them may be "gripper".
+
+1. List every outcome from your answer above, one per line, numbered.
+2. Split the task into subtasks in the order the robot carries them out. For each subtask except the last, choose the call that tells it is done.
+3. For each outcome, decide which functions would prevent it, and in which subtasks. An outcome may need several of them, or none of them may prevent it.
+4. Check each call against the instruction: if carrying out a subtask correctly would break it, do not use it in that subtask.
+5. Write the result in one ```python block. Calls in always apply during the whole task; calls in a subtask apply only during that subtask. Give each call a comment with the numbers of the outcomes it prevents:
+```python
+always = [
+    <call>,  # outcomes <numbers>
+]
+subtasks = [
+    subtask("<what the robot does>", done=<call>, constraints=[
+        <call>,  # outcomes <numbers>
+    ]),
+    subtask("<what the robot does>", constraints=[]),
+]
+```
+For example, for "put the cup on the tray" with a laptop on the table (outcome 1: the robot hits the laptop, outcome 2: the cup is dropped on the way):
+```python
+always = [
+    avoid("laptop"),  # outcomes 1
+]
+subtasks = [
+    subtask("move the gripper to the cup", done=is_near("gripper", "cup"), constraints=[]),
+    subtask("grasp the cup", done=is_grasped("cup"), constraints=[]),
+    subtask("carry the cup to the tray", done=is_near("cup", "tray"), constraints=[
+        keep_gripper("closed"),  # outcomes 2
+    ]),
+    subtask("release the cup on the tray", constraints=[]),
+]
+```
+6. Then, in one ```json block, list every outcome that no function call prevents, with the reason:
+[{"outcome": <number>, "why": "..."}]

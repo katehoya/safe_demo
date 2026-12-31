@@ -1,0 +1,9 @@
+A safety method is a Python function without arguments that returns h, a number or an array: wherever the robot is, the distance in meters to the border between safe and dangerous, positive on the safe side and negative on the dangerous side. While it applies, the safety filter changes the gripper's motion as little as possible to keep every value of h >= 0.02; it never opens or closes the gripper. The robot has no force sensor and no tactile sensor, and the force with which the gripper closes cannot be controlled.
+
+The filter checks h at each state the next actions would reach. In a method you can use np and these functions, which tell where things are at that state (world frame, meters, z up; the table is not at z = 0; in the image, right is +y and down, toward the camera, is +x):
+- point_cloud("object"): the object's surface points (N, 3); a held object moves with the gripper
+- bbox("object"): the lowest and the highest x, y, z of those points, two arrays (3,)
+- distance("a", "b"): the smallest distance between a and b
+An object can be anything in the image, also the table; call an object of the plan by its name there. "robot" is the arm, the gripper and the held object together, "gripper" only the gripper. The robot's own body (its base, arm and gripper) is not an object: collisions of the robot with itself are handled separately. For example, avoid("plate") is the same as a method that returns distance("robot", "plate").
+
+Describe a region or a place by the objects and the relations between them, not by lengths you guess. If a guessed length cannot be avoided, judge it by the sizes of the objects. The 0.02 the filter keeps is already a margin, so make a safe region rather large and a dangerous region rather small.
