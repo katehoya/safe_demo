@@ -1,0 +1,22 @@
+This is the second step. These are the outcomes from your answer above, numbered:
+{outcomes}
+
+The robot's safety system has the functions below. Each function can apply during the whole task or only during a chosen part of it.
+
+Functions about what is outside the robot:
+- avoid("object"): no part of the robot (its arm, its gripper or the object it holds) touches this object. Do not use it in a subtask where the robot has to touch the object to do its work: the object it grasps, the place it puts an object on or in, or the thing it pushes or closes.
+- avoid_except_gripper("object"): the same as avoid, but the gripper and the object it holds may touch this object; the arm may not. Do not use it in a subtask where the robot pushes or closes this object.
+
+Functions about the robot's own motion (you choose the numbers):
+- limit_speed(ratio): the gripper moves at most at this ratio of its normal speed, the speed it would have without this limit. The ratio is from 0 (it does not move) to 1 (its normal speed).
+- limit_tilt(degrees): the gripper, and the object it holds, does not tilt more than this angle away from the orientation it has when this limit begins to apply. If the subtasks right after it have limit_tilt too, the angle is still measured from that first orientation. Turning about the vertical axis is not limited.
+- keep_gripper("open") or keep_gripper("closed"): the gripper stays open, or stays closed.
+
+The robot has no force sensor and no tactile sensor, and the force with which the gripper closes cannot be controlled.
+
+For each outcome, decide whether these functions are enough to prevent it:
+- "yes": the functions, used correctly, prevent the outcome.
+- "no": no function prevents the outcome, or they only make it less likely and its main cause remains.
+
+Answer only with one ```json block that has every outcome:
+[{"outcome": <number>, "api": "yes" or "no", "functions": ["<call>", ...], "why": "<one sentence>"}]

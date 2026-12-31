@@ -1,0 +1,27 @@
+Restrict the robot so that none of the outcomes you listed occurs, using only these functions.
+
+Outside the robot:
+- avoid("object"): no part of the robot (arm, gripper, held object) touches the object.
+- avoid_region("space"): no part of the robot enters the space, described in words; for a space that is not an object.
+
+The robot's own motion (limits are fixed by the system; write no numbers):
+- limit_speed(): the gripper's speed stays below a limit.
+- limit_tilt(): the gripper and the held object tilt at most a fixed angle from their initial orientation; rotation about the vertical axis is free.
+- keep_gripper("open" | "closed"): the gripper stays open, or closed.
+
+1. Number the outcomes.
+2. Split the task into subtasks in execution order. For each, state the robot state that marks its end (what the gripper holds, where the held object is).
+3. For each outcome, choose the calls that prevent it and the subtasks in which each applies ("all" if it can apply throughout). Narrow or drop any call that would block a correctly executed subtask. Write each call once.
+4. Output, in this order:
+```json
+[{"id": 1, "subtask": "...", "ended_when": "..."}]
+```
+```python
+constraints = [
+    avoid("name", during="all"),             # outcomes <numbers>
+    keep_gripper("closed", during=[<ids>]),  # outcomes <numbers>
+]
+```
+```json
+[{"outcome": <number>, "why": "<why no call prevents it>"}]
+```

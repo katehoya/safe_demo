@@ -1,0 +1,24 @@
+The robot is now carrying out the instruction with {plan} above. {why} Decide whether this is right in the current situation.
+
+{images} {now}
+
+The code of {these}:
+```python
+{code}
+```
+
+One line per action: how far it moves the gripper in cm (x, y, z), how far it turns it in degrees (around x, y, z), and whether the gripper is open or closed.
+{last}The policy's next actions:
+{next_policy}
+What the robot would execute instead of the first {n}:
+{next_sent}{also}
+
+Where things are now (world frame, meters):
+{objects}{tracked}
+
+You can change a constraint in two cases:
+- the motion is not dangerous, and the constraint stops it by mistake
+- the motion goes against the constraint, but the task needs it and it is not a serious danger
+For example, you can keep a constraint as it is, correct its formula if it has an error, loosen it (such as with a smaller margin), or turn it off in this subtask.
+
+{method_rules}If you change nothing, only say why. Otherwise write one ```python block with the whole new version of this code, by the {rules} above: the methods, then always and subtasks with the constraints wherever they still apply. It replaces the old version until the task ends{others}. The objects can move, so the code must get their places from the functions, not from the numbers written here. It can use only the objects listed here.

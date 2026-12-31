@@ -8,7 +8,6 @@ import base64
 from pathlib import Path
 
 import numpy as np
-from scipy import ndimage
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
@@ -106,12 +105,6 @@ def is_flat(pmap, mask):
     return np.ptp(np.percentile(pmap[mask][:, 2], [1, 99])) < FLAT
 
 
-def grow_surface(pmap, mask):
-    """Extends a flat surface to the connected pixels at the same height (e.g. a table patch to the visible table)."""
-    labels, _ = ndimage.label(np.abs(pmap[..., 2] - np.median(pmap[mask][:, 2])) < FLAT / 2)
-    return np.isin(labels, np.unique(labels[mask & (labels > 0)])) | mask
-
-
 def drop_strays(points):
     """Drops small groups of points away from the rest (mask pixels that fell on the background): points closer than
     LINK belong together, and a group with less than STRAY of all points is dropped.
@@ -145,8 +138,10 @@ def region_objects(pmap, regions, masks):
 
 
 def mask_points(pmap, mask):
-    """World points of one object's mask: a flat surface grows to the visible surface, stray groups are dropped."""
-    return thin(pmap[grow_surface(pmap, mask)]) if is_flat(pmap, mask) else drop_strays(thin(pmap[mask]))
+    """World points of one object's mask. Stray groups are dropped, but not of a flat surface: objects on a table can cut
+    it into separate parts."""
+    points = thin(pmap[mask])
+    return points if is_flat(pmap, mask) else drop_strays(points)
 
 
 def object_points(pmap, masks):
